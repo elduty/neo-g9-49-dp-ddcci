@@ -71,6 +71,37 @@ Download the `.zip` archive for your desired version from the [Releases](../../r
 
 ---
 
+## Optional: Local Dimming over DDC/CI (`--local-dimming`, 1015.0 only)
+
+Stock firmware has no VCP code for Local Dimming, and the OSD's **Auto** setting still dims SDR content on some units. With `--local-dimming`, the patcher also turns the unused engineering SET handler for VCP `0xE7` into Local Dimming:
+
+| VCP `0xE7` value | Local Dimming |
+| --- | --- |
+| 0 | Off |
+| 1 | Auto |
+| 2 | Low |
+| 3 | High |
+
+```bash
+python patch_firmware.py --local-dimming path/to/M-A9549GGPA.zip
+```
+
+- **What it changes:** the first 11 instructions of the `0xE7` handler (34 bytes, file `0x0370B8`), on top of the 1-byte DP patch. The new body calls the same `SetOsdValue(0x5F, value, 1)` the OSD menu uses, so a write behaves exactly like picking the setting in the menu, and the value is saved. A high byte other than 0, or a value above 3, takes the stock "unsupported VCP" path. The jump table is unchanged.
+- **Why it can't affect boot:** the only way into that code is its own SET jump-table slot. The instruction before it is an unconditional branch, and nothing at startup sends a DDC SET `0xE7`. The old `0xE7` function (an engineering toggle of one scaler register bit) is gone.
+- **Checks:** the patcher verifies the stock bytes at every site it reads or writes before touching anything:
+  - the handler and the words on either side of it;
+  - the jump-table slots;
+  - the first word of each function the new code jumps to.
+
+  It then checks the exact set of changed bytes and the result's sum16.
+- **Output:** `M-A9549GGPA-0000.0[4246].img`, SHA-256 `bddfa09fae2e09f7c47c6593ab4cfb7743ce9c547daa8e7d4414822563b3f69d`. Without the flag, the output is unchanged (`[4065]`, `70b3e49b…`).
+- **Tested** on a 49" G95NA (1015.0), flashed through Software Update:
+  - `betterdisplaycli set -name=<display> -ddc -vcp=0xE7 -value=0` switches the OSD to Off, and `-value=3` to High;
+  - the setting survives a power cycle.
+
+  There is no readback, because the monitor does not answer reads of `0xE7`; check the OSD.
+- **Rollback:** the stock rollback image the patcher writes, or a DP-only image built without the flag.
+
 ## Flashing Instructions
 
 1. Freshly quick-format a reliable USB flash drive as **FAT32** (MBR).

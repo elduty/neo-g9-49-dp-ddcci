@@ -83,6 +83,43 @@ PREFIX_SIG = bytes.fromhex("96102000b010200082102000a210205010800008a0102001")
 TAIL_SIG = bytes.fromhex("912c00019a100008833c4001900a20ff8088600112bffff59210206e")
 EXPECTED_CHK_HEADER = bytes.fromhex("aa55faed43484bff")
 
+# Optional Local Dimming over DDC/CI (--local-dimming), verified for 1015.0 only.
+# Stock firmware has no VCP code for Local Dimming. This rewrites the body of
+# the unused engineering SET handler for VCP 0xE7 (a write-only toggle of one
+# scaler register bit) so that it calls the OSD's own setter:
+#   SetOsdValue(0x5F /* Local Dimming */, SL, 1)  with SL 0 Off, 1 Auto, 2 Low, 3 High
+# SH != 0 or SL > 3 take the stock "unsupported VCP" path. The handler is only
+# reachable through its own SET jump-table slot (the word before it is an
+# unconditional branch), so nothing at boot runs it. The jump table itself is
+# not changed.
+LOCAL_DIMMING = {
+    # Stock SHA-256 of 1015.0 -> sites (file offsets) and bytes.
+    "afbfdde1a39b894ec2f0807a204518e474a67aa4e8a3be326dd6416d066787e1": {
+        "e7_offset": 0x0370B8,  # VA 0x00C158 in chunk 5 (file offset = VA + 0x2AF60)
+        "checks": {
+            # First 11 words of the stock 0xE7 handler (replaced).
+            0x0370B8: "c20c6004 80a06000 128002f9 80a0600a e20c6005 80a46001 02800330 80a46000 32bfffac 82102001 3b2a00ea",
+            # VA 0xC150: ba 0xc028 ; mov 1,%g1 -- no fall-through into the handler.
+            0x0370B0: "10bfffb6 82102001",
+            # VA 0xC1C0: end of the 0xE7 handler and head of the 0x1F handler.
+            0x037120: "10bfff9a 82102001 4002ece6",
+            # SET jump-table slots 0x00, 0x10 and 0xE7 (table at VA 0xB174).
+            0x0360D4: "0000c024",
+            0x036114: "0000c76c",
+            0x036470: "0000c158",
+            # First word of each target the new body uses.
+            0x0F3DA8: "9de3bf98",  # VA 0xC8E48 SetOsdValue: save %sp,-104,%sp
+            0x036F84: "82102001",  # VA 0xC024 unsupported path: mov 1,%g1
+            0x037004: "fa0b60b9",  # VA 0xC0A4 SET success tail: ldub [%o5+0xb9],%i5
+        },
+        # c158 ldub [%l1+4],%o0 ; cmp %o0,0 ; bne 0xc024 ; ldub [%l1+5],%o1 (delay)
+        # c168 cmp %o1,3 ; bgu 0xc024 ; mov 0x5f,%o0 (delay)
+        # c174 call 0xc8e48 ; mov 1,%o2 (delay) ; ba 0xc0a4 ; sethi 0x2a00df,%o5 (delay)
+        "new": "d00c6004 80a22000 12bfffb1 d20c6005 80a26003 18bfffae 9010205f 4002f335 94102001 10bfffca 1b2a00df",
+        "expected_mod_sum16": 0x4246,
+    },
+}
+
 
 def load_input_image(input_path: str) -> bytes:
     """Load the raw .img payload from either a .zip archive or a .img file."""
@@ -206,6 +243,7 @@ def patch_firmware(
     output_dir: str,
     write_rollback: bool,
     allow_unknown: bool,
+    local_dimming: bool = False,
 ) -> None:
     """Verify a 49" Neo G9 M-A9549GGPA image, apply the DP DDC/CI patch, and verify output."""
     stock = load_input_image(input_path)
@@ -213,6 +251,9 @@ def patch_firmware(
     stock_sum16 = sum(stock) & 0xFFFF
 
     known = KNOWN_VERSIONS.get(stock_sha256)
+    ld = LOCAL_DIMMING.get(stock_sha256) if local_dimming else None
+    if local_dimming and ld is None:
+        raise ValueError("--local-dimming is only verified for stock firmware 1015.0 (SHA-256 afbfdde1...).")
     if known is None and not allow_unknown:
         raise ValueError(
             f"Unrecognized firmware SHA-256: {stock_sha256}\n"
@@ -243,6 +284,15 @@ def patch_firmware(
     buf[patch_byte_offset] = 0x52
 
     expected_diff_offsets = {patch_byte_offset}
+    if ld is not None:
+        for off, hexwords in ld["checks"].items():
+            want = bytes.fromhex(hexwords.replace(" ", ""))
+            if stock[off : off + len(want)] != want:
+                raise ValueError(f"--local-dimming: unexpected stock bytes at file offset 0x{off:06X}; refusing to patch.")
+        body = bytes.fromhex(ld["new"].replace(" ", ""))
+        e7 = ld["e7_offset"]
+        buf[e7 : e7 + len(body)] = body
+        expected_diff_offsets |= {e7 + k for k in range(len(body)) if body[k] != stock[e7 + k]}
     new_ch58_sum = None
     if has_ch58_hdr_sum:
         leon2m_mod = b"".join(bytes(buf[chunks[i]["p_start"] : chunks[i]["p_end"]]) for i in range(5, 9))
@@ -268,10 +318,9 @@ def patch_firmware(
 
     mod_sum16 = sum(modified) & 0xFFFF
     mod_sha256 = hashlib.sha256(modified).hexdigest()
-    if known is not None and mod_sum16 != known["expected_mod_sum16"]:
-        raise AssertionError(
-            f"Patched sum16 mismatch for {ver_label}: 0x{mod_sum16:04X} != 0x{known['expected_mod_sum16']:04X}"
-        )
+    want_sum16 = ld["expected_mod_sum16"] if ld is not None else (known["expected_mod_sum16"] if known else None)
+    if want_sum16 is not None and mod_sum16 != want_sum16:
+        raise AssertionError(f"Patched sum16 mismatch for {ver_label}: 0x{mod_sum16:04X} != 0x{want_sum16:04X}")
 
     mod_filename = f"M-A9549GGPA-0000.0[{mod_sum16:04X}].img"
     rb_filename = f"M-A9549GGPA-0000.0[{stock_sum16:04X}].img"
@@ -298,6 +347,8 @@ def patch_firmware(
     print(f"  Code change  : file 0x{patch_byte_offset:06x} (VA 0x{va:06x}): 0x50 -> 0x52 (mov 0x50, %l1 -> mov 0x52, %l1)")
     if new_ch58_sum is not None:
         print(f"  Chunks 5..8  : updated header checksum to 0x{new_ch58_sum:04X}")
+    if ld is not None:
+        print(f"  Local Dimming: VCP 0xE7 handler at file 0x{ld['e7_offset']:06x} -> SetOsdValue(0x5F, SL, 1)")
     if rb_out:
         print(f"Stock rollback : {rb_out}")
         print(f"  Sum16        : 0x{stock_sum16:04X}")
@@ -338,6 +389,11 @@ def main() -> int:
         action="store_true",
         help="Attempt patching unlisted M-A9549GGPA-* versions using structural verification",
     )
+    parser.add_argument(
+        "--local-dimming",
+        action="store_true",
+        help="Also make Local Dimming settable over DDC/CI as VCP 0xE7 (0 Off, 1 Auto, 2 Low, 3 High); 1015.0 only",
+    )
     args = parser.parse_args()
 
     try:
@@ -346,6 +402,7 @@ def main() -> int:
             args.output_dir,
             write_rollback=not args.no_rollback,
             allow_unknown=args.allow_unknown,
+            local_dimming=args.local_dimming,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
